@@ -104,13 +104,11 @@ int Levitator::sendNewDivider(unsigned int newDivider) {
 
 
 	unsigned char* dividerMessage = new unsigned char[2 * 256 * numBoards];
-	//memset(dividerMessage, 0, 512 * numBoards * sizeof(unsigned char));
+	memset(dividerMessage, 0, 512 * numBoards * sizeof(unsigned char));
 
-	memcpy(&dividerMessage[0], &phases_disc[0], 256 * sizeof(unsigned char)); //Bottom phase 
-	memcpy(&dividerMessage[256], &amplitudes_disc[0], 256 * sizeof(unsigned char)); //Bottom amplitude 
-	if (numBoards > 1) {
-		memcpy(&dividerMessage[2*256], &phases_disc[256], 256 * sizeof(unsigned char)); //Bottom phase 
-		memcpy(&dividerMessage[3 * 256], &amplitudes_disc[256], 256 * sizeof(unsigned char)); //Bottom amplitude 
+	for (int b = 0; b < numBoards; b++) {
+		memcpy(&dividerMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+		memcpy(&dividerMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
 	}
 
 
@@ -165,29 +163,19 @@ int Levitator::sendMessages(float* phases, float* amplitudes, float relative_amp
 			}
 
 			int package_index = p * 2 * numUpdateGeometries * 256 * numBoards;
-			memcpy(&messages[package_index + 256 * 2 * g], &phases_disc[0], (256 * sizeof(unsigned char))); //Bottom phase 
-			memcpy(&messages[package_index + 256 * 2 * g + 256], &amplitudes_disc[0], (256 * sizeof(unsigned char))); //Bottom amplitude 
-			messages[package_index + (256 * 2) * g] += 128;
-
-			if (numBoards > 1) {
-				memcpy(&messages[package_index + (256 * 2) * (numGeometriesPerPackage + g)], &phases_disc[256], 256 * sizeof(unsigned char)); //Top phase
-				memcpy(&messages[package_index + (256 * 2) * (numGeometriesPerPackage + g) + 256], &amplitudes_disc[256], 256 * sizeof(unsigned char));//Top amplitude
-
-				messages[package_index + (256 * 2) * (numGeometriesPerPackage + g)] += 128;
+			for (int b = 0; b < numBoards; b++) {
+				int offset = package_index + (256 * 2) * (numGeometriesPerPackage * b + g);
+				memcpy(&messages[offset], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+				memcpy(&messages[offset + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+				messages[offset] += 128;
 			}
 
-
-			if (p == 0 && g == 0) { // Added by Ryuji
-				memcpy(&initMessage[0], &phases_disc[0], (256 * sizeof(unsigned char))); //Bottom phase 
-				memcpy(&initMessage[256], &amplitudes_disc[0], (256 * sizeof(unsigned char))); //Bottom amplitude 
-				initMessage[0] += 128;
-				if (numBoards > 1) {
-					memcpy(&initMessage[2*256 ], &phases_disc[256], (256 * sizeof(unsigned char))); //Bottom phase 
-					memcpy(&initMessage[3 * 256], &amplitudes_disc[256], (256 * sizeof(unsigned char))); //Bottom amplitude 
-					initMessage[256 * numBoards] += 128;
+			if (p == 0 && g == 0) {
+				for (int b = 0; b < numBoards; b++) {
+					memcpy(&initMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+					memcpy(&initMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+					initMessage[512 * b] += 128;
 				}
-				
-				
 			}
 			geometry++;
 		}
