@@ -1,4 +1,5 @@
 #include "Levitator.h"
+#include <math.h>
 
 void printV2(const char* str) {
 	printf("%s\n", str);
@@ -71,14 +72,17 @@ int Levitator::init_driver() {
 	driver->readParameters(transducerPositions, transducerNormals, mappings, phaseDelays, amplitudeAdjust, &numDiscreteLevels);
 
 
-	disc = AsierInho::createAsierInho();
-	if (numBoards > 1) {
-		bool x = disc->connect(AsierInho::BensDesign, boardIDs[0], boardIDs[1]);
-	}
-	else {
-		bool x = disc->connect(AsierInho::BensDesign, boardIDs[0]);
-	}
-	disc->disconnect();
+	// disc (AsierInho V1) disabled: its API only supports 2 boards.
+	// Discretization is now done inline in sendMessages using
+	// mappings, phaseDelays, and numDiscreteLevels from driver->readParameters.
+	//disc = AsierInho::createAsierInho();
+	//if (numBoards > 1) {
+	//	bool x = disc->connect(AsierInho::BensDesign, boardIDs[0], boardIDs[1]);
+	//}
+	//else {
+	//	bool x = disc->connect(AsierInho::BensDesign, boardIDs[0]);
+	//}
+	//disc->disconnect();
 
 	//float* trans = this->getTransducerPositions(); //Print Transducers
 	//printf("%d\n", this->getNumTransducers());
@@ -152,29 +156,58 @@ int Levitator::sendMessages(float* phases, float* amplitudes, float relative_amp
 	for (int p = 0; p < number_of_packages; p++) { //iterate over the packages to send at once
 		int numGeometriesPerPackage = min(numUpdateGeometries, num_geometries - geometry);
 		for (int g = 0; g < numGeometriesPerPackage; g++) { //
-			disc->discretizePhases(&(phases[geometry * numTransducers]), phases_disc);
-			if (amplitudes) {
-				disc->discretizeAmplitudes(&(amplitudes[geometry * numTransducers]), amplitudes_disc);
-				disc->correctPhasesShift(phases_disc, amplitudes_disc);
-			}
-			else {
-				unsigned char disc_amp = disc->_discretizeAmplitude(relative_amp);
-				memset(amplitudes_disc, disc_amp, numTransducers * sizeof(unsigned char));
+			// Inline discretization (replaces disc->discretizePhases/Amplitudes)
+			float* geoPhases = &(phases[geometry * numTransducers]);
+			float* geoAmps = amplitudes ? &(amplitudes[geometry * numTransducers]) : nullptr;
+
+			// Discretize phases and amplitudes per transducer
+			for (int i = 0; i < numTransducers; i++) {
+				// Phase: [0, 2*PI) -> [0, numDiscreteLevels-1], apply phaseDelays
+				float normPhase = geoPhases[i] / (2.0f * 3.14159265358979f);
+				normPhase = normPhase - floorf(normPhase);  // wrap to [0, 1)
+				int dp = (int)(normPhase * numDiscreteLevels) + phaseDelays[i];
+				dp = ((dp % numDiscreteLevels) + numDiscreteLevels) % numDiscreteLevels;
+				phases_disc[i] = (unsigned char)dp;
+
+				// Amplitude: [0, 1] -> [0, 63]
+				if (geoAmps) {
+					int da = (int)(geoAmps[i] * 63.0f + 0.5f);
+					if (da < 0) da = 0;
+					if (da > 63) da = 63;
+					amplitudes_disc[i] = (unsigned char)da;
+				} else {
+					int da = (int)(relative_amp * 63.0f + 0.5f);
+					if (da < 0) da = 0;
+					if (da > 63) da = 63;
+					amplitudes_disc[i] = (unsigned char)da;
+				}
 			}
 
+			// Pack into messages with PIN mapping (per board)
 			int package_index = p * 2 * numUpdateGeometries * 256 * numBoards;
 			for (int b = 0; b < numBoards; b++) {
 				int offset = package_index + (256 * 2) * (numGeometriesPerPackage * b + g);
-				memcpy(&messages[offset], &phases_disc[256 * b], 256 * sizeof(unsigned char));
-				memcpy(&messages[offset + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
-				messages[offset] += 128;
+				// Zero out this board's slot
+				memset(&messages[offset], 0, 512);
+				for (int t = 0; t < 256; t++) {
+					int srcIdx = b * 256 + t;
+					int pinIdx = mappings[srcIdx] % 256;
+					messages[offset + pinIdx] = phases_disc[srcIdx];
+					messages[offset + 256 + pinIdx] = amplitudes_disc[srcIdx];
+				}
+				messages[offset] |= 0x80;  // start bit
 			}
 
 			if (p == 0 && g == 0) {
 				for (int b = 0; b < numBoards; b++) {
-					memcpy(&initMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
-					memcpy(&initMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
-					initMessage[512 * b] += 128;
+					memset(&initMessage[512 * b], 0, 512);
+					for (int t = 0; t < 256; t++) {
+						int srcIdx = b * 256 + t;
+						int pinIdx = mappings[srcIdx] % 256;
+						initMessage[512 * b + pinIdx] = phases_disc[srcIdx];
+						initMessage[512 * b + 256 + pinIdx] = amplitudes_disc[srcIdx];
+					}
+					initMessage[512 * b] |= 0x80;  // start bit
 				}
 			}
 			geometry++;
