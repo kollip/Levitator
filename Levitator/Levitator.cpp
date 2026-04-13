@@ -183,31 +183,20 @@ int Levitator::sendMessages(float* phases, float* amplitudes, float relative_amp
 				}
 			}
 
-			// Pack into messages with PIN mapping (per board)
+			// Pack into messages (no PIN mapping here — Python apply_pat_permutation handles it)
 			int package_index = p * 2 * numUpdateGeometries * 256 * numBoards;
 			for (int b = 0; b < numBoards; b++) {
 				int offset = package_index + (256 * 2) * (numGeometriesPerPackage * b + g);
-				// Zero out this board's slot
-				memset(&messages[offset], 0, 512);
-				for (int t = 0; t < 256; t++) {
-					int srcIdx = b * 256 + t;
-					int pinIdx = mappings[srcIdx] % 256;
-					messages[offset + pinIdx] = phases_disc[srcIdx];
-					messages[offset + 256 + pinIdx] = amplitudes_disc[srcIdx];
-				}
-				messages[offset] |= 0x80;  // start bit
+				memcpy(&messages[offset], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+				memcpy(&messages[offset + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+				messages[offset] += 128;
 			}
 
 			if (p == 0 && g == 0) {
 				for (int b = 0; b < numBoards; b++) {
-					memset(&initMessage[512 * b], 0, 512);
-					for (int t = 0; t < 256; t++) {
-						int srcIdx = b * 256 + t;
-						int pinIdx = mappings[srcIdx] % 256;
-						initMessage[512 * b + pinIdx] = phases_disc[srcIdx];
-						initMessage[512 * b + 256 + pinIdx] = amplitudes_disc[srcIdx];
-					}
-					initMessage[512 * b] |= 0x80;  // start bit
+					memcpy(&initMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+					memcpy(&initMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+					initMessage[512 * b] += 128;
 				}
 			}
 			geometry++;
