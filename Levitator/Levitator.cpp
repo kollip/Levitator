@@ -1,4 +1,5 @@
 #include "Levitator.h"
+#define _USE_MATH_DEFINES
 #include <math.h>
 
 void printV2(const char* str) {
@@ -72,17 +73,8 @@ int Levitator::init_driver() {
 	driver->readParameters(transducerPositions, transducerNormals, mappings, phaseDelays, amplitudeAdjust, &numDiscreteLevels);
 
 
-	// disc (AsierInho V1) disabled: its API only supports 2 boards.
-	// Discretization is now done inline in sendMessages using
-	// mappings, phaseDelays, and numDiscreteLevels from driver->readParameters.
-	//disc = AsierInho::createAsierInho();
-	//if (numBoards > 1) {
-	//	bool x = disc->connect(AsierInho::BensDesign, boardIDs[0], boardIDs[1]);
-	//}
-	//else {
-	//	bool x = disc->connect(AsierInho::BensDesign, boardIDs[0]);
-	//}
-	//disc->disconnect();
+	// disc (AsierInho V1) removed: its API only supports 2 boards.
+	// Using driver (AsierInho V2) for discretization instead — already N-board aware.
 
 	//float* trans = this->getTransducerPositions(); //Print Transducers
 	//printf("%d\n", this->getNumTransducers());
@@ -156,34 +148,43 @@ int Levitator::sendMessages(float* phases, float* amplitudes, float relative_amp
 	for (int p = 0; p < number_of_packages; p++) { //iterate over the packages to send at once
 		int numGeometriesPerPackage = min(numUpdateGeometries, num_geometries - geometry);
 		for (int g = 0; g < numGeometriesPerPackage; g++) { //
-			// Inline discretization (replaces disc->discretizePhases/Amplitudes)
-			float* geoPhases = &(phases[geometry * numTransducers]);
-			float* geoAmps = amplitudes ? &(amplitudes[geometry * numTransducers]) : nullptr;
-
-			// Discretize phases and amplitudes per transducer
-			for (int i = 0; i < numTransducers; i++) {
-				// Phase: [0, 2*PI) -> [0, numDiscreteLevels-1], apply phaseDelays
-				float normPhase = geoPhases[i] / (2.0f * 3.14159265358979f);
-				normPhase = normPhase - floorf(normPhase);  // wrap to [0, 1)
-				int dp = (int)(normPhase * numDiscreteLevels) + phaseDelays[i];
-				dp = ((dp % numDiscreteLevels) + numDiscreteLevels) % numDiscreteLevels;
-				phases_disc[i] = (unsigned char)dp;
-
-				// Amplitude: [0, 1] -> [0, 63]
-				if (geoAmps) {
-					int da = (int)(geoAmps[i] * 63.0f + 0.5f);
-					if (da < 0) da = 0;
-					if (da > 63) da = 63;
-					amplitudes_disc[i] = (unsigned char)da;
-				} else {
-					int da = (int)(relative_amp * 63.0f + 0.5f);
-					if (da < 0) da = 0;
-					if (da > 63) da = 63;
-					amplitudes_disc[i] = (unsigned char)da;
+			// Inline discretize (copied from AsierInhoImpl.cpp, with 512 -> numTransducers for N-board)
+			{
+				float* geoPhases = &(phases[geometry * numTransducers]);
+				// discretizePhases: phaseAdjust calibration + PIN mapping + discretize
+				for (int index = 0; index < numTransducers; index++) {
+					int PIN_index = mappings[index];
+					float correctedPhase = geoPhases[index] - (float)(phaseDelays[index] * M_PI / 180.0f);
+					// _discretizePhase
+					float mod_phase = fmodf(correctedPhase, (float)(2.0 * M_PI));
+					if (mod_phase < 0) mod_phase += (float)(2.0 * M_PI);
+					float normalized_Phase = mod_phase / (float)(2.0 * M_PI);
+					int discrete = (int)(normalized_Phase * 128);
+					phases_disc[PIN_index] = (unsigned char)(discrete);
+				}
+				if (amplitudes) {
+					float* geoAmps = &(amplitudes[geometry * numTransducers]);
+					// discretizeAmplitudes: PIN mapping + asin nonlinear transform
+					for (int i = 0; i < numTransducers; i++) {
+						unsigned char discreteAmplitude = (unsigned char)((64 * 2.0f / M_PI) * asinf(geoAmps[i]));
+						int pinIndex = mappings[i];
+						amplitudes_disc[pinIndex] = discreteAmplitude;
+					}
+					// correctPhasesShift: duty cycle phase correction
+					for (int i = 0; i < numTransducers; i++) {
+						unsigned char shift = (64 - amplitudes_disc[i]) / 2;
+						if (phases_disc[i] + shift < 128)
+							phases_disc[i] = phases_disc[i] + shift;
+						else
+							phases_disc[i] = phases_disc[i] + shift - 128;
+					}
+				}
+				else {
+					unsigned char disc_amp = (unsigned char)((64 * 2.0f / M_PI) * asinf(relative_amp));
+					memset(amplitudes_disc, disc_amp, numTransducers * sizeof(unsigned char));
 				}
 			}
 
-			// Pack into messages (no PIN mapping here — Python apply_pat_permutation handles it)
 			int package_index = p * 2 * numUpdateGeometries * 256 * numBoards;
 			for (int b = 0; b < numBoards; b++) {
 				int offset = package_index + (256 * 2) * (numGeometriesPerPackage * b + g);
