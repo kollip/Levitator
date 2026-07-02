@@ -1,3 +1,5 @@
+#define _USE_MATH_DEFINES
+#include <math.h>
 #include "Levitator.h"
 
 void printV2(const char* str) {
@@ -71,14 +73,8 @@ int Levitator::init_driver() {
 	driver->readParameters(transducerPositions, transducerNormals, mappings, phaseDelays, amplitudeAdjust, &numDiscreteLevels);
 
 
-	disc = AsierInho::createAsierInho();
-	if (numBoards > 1) {
-		bool x = disc->connect(AsierInho::BensDesign, boardIDs[0], boardIDs[1]);
-	}
-	else {
-		bool x = disc->connect(AsierInho::BensDesign, boardIDs[0]);
-	}
-	disc->disconnect();
+	// disc (AsierInho V1) removed: its API only supports 2 boards.
+	// Using driver (AsierInho V2) for discretization instead — already N-board aware.
 
 	//float* trans = this->getTransducerPositions(); //Print Transducers
 	//printf("%d\n", this->getNumTransducers());
@@ -104,13 +100,11 @@ int Levitator::sendNewDivider(unsigned int newDivider) {
 
 
 	unsigned char* dividerMessage = new unsigned char[2 * 256 * numBoards];
-	//memset(dividerMessage, 0, 512 * numBoards * sizeof(unsigned char));
+	memset(dividerMessage, 0, 512 * numBoards * sizeof(unsigned char));
 
-	memcpy(&dividerMessage[0], &phases_disc[0], 256 * sizeof(unsigned char)); //Bottom phase 
-	memcpy(&dividerMessage[256], &amplitudes_disc[0], 256 * sizeof(unsigned char)); //Bottom amplitude 
-	if (numBoards > 1) {
-		memcpy(&dividerMessage[2*256], &phases_disc[256], 256 * sizeof(unsigned char)); //Bottom phase 
-		memcpy(&dividerMessage[3 * 256], &amplitudes_disc[256], 256 * sizeof(unsigned char)); //Bottom amplitude 
+	for (int b = 0; b < numBoards; b++) {
+		memcpy(&dividerMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+		memcpy(&dividerMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
 	}
 
 
@@ -154,40 +148,57 @@ int Levitator::sendMessages(float* phases, float* amplitudes, float relative_amp
 	for (int p = 0; p < number_of_packages; p++) { //iterate over the packages to send at once
 		int numGeometriesPerPackage = min(numUpdateGeometries, num_geometries - geometry);
 		for (int g = 0; g < numGeometriesPerPackage; g++) { //
-			disc->discretizePhases(&(phases[geometry * numTransducers]), phases_disc);
-			if (amplitudes) {
-				disc->discretizeAmplitudes(&(amplitudes[geometry * numTransducers]), amplitudes_disc);
-				disc->correctPhasesShift(phases_disc, amplitudes_disc);
-			}
-			else {
-				unsigned char disc_amp = disc->_discretizeAmplitude(relative_amp);
-				memset(amplitudes_disc, disc_amp, numTransducers * sizeof(unsigned char));
+			// Inline discretize (copied from AsierInhoImpl.cpp, with 512 -> numTransducers for N-board)
+			{
+				float* geoPhases = &(phases[geometry * numTransducers]);
+				// discretizePhases: phaseAdjust calibration + PIN mapping + discretize
+				for (int index = 0; index < numTransducers; index++) {
+					int PIN_index = mappings[index];
+					float correctedPhase = geoPhases[index] - (float)(phaseDelays[index] * M_PI / 180.0f);
+					// _discretizePhase
+					float mod_phase = fmodf(correctedPhase, (float)(2.0 * M_PI));
+					if (mod_phase < 0) mod_phase += (float)(2.0 * M_PI);
+					float normalized_Phase = mod_phase / (float)(2.0 * M_PI);
+					int discrete = (int)(normalized_Phase * 128);
+					phases_disc[PIN_index] = (unsigned char)(discrete);
+				}
+				if (amplitudes) {
+					float* geoAmps = &(amplitudes[geometry * numTransducers]);
+					// discretizeAmplitudes: PIN mapping + asin nonlinear transform
+					for (int i = 0; i < numTransducers; i++) {
+						unsigned char discreteAmplitude = (unsigned char)((64 * 2.0f / M_PI) * asinf(geoAmps[i]));
+						int pinIndex = mappings[i];
+						amplitudes_disc[pinIndex] = discreteAmplitude;
+					}
+					// correctPhasesShift: duty cycle phase correction
+					for (int i = 0; i < numTransducers; i++) {
+						unsigned char shift = (64 - amplitudes_disc[i]) / 2;
+						if (phases_disc[i] + shift < 128)
+							phases_disc[i] = phases_disc[i] + shift;
+						else
+							phases_disc[i] = phases_disc[i] + shift - 128;
+					}
+				}
+				else {
+					unsigned char disc_amp = (unsigned char)((64 * 2.0f / M_PI) * asinf(relative_amp));
+					memset(amplitudes_disc, disc_amp, numTransducers * sizeof(unsigned char));
+				}
 			}
 
 			int package_index = p * 2 * numUpdateGeometries * 256 * numBoards;
-			memcpy(&messages[package_index + 256 * 2 * g], &phases_disc[0], (256 * sizeof(unsigned char))); //Bottom phase 
-			memcpy(&messages[package_index + 256 * 2 * g + 256], &amplitudes_disc[0], (256 * sizeof(unsigned char))); //Bottom amplitude 
-			messages[package_index + (256 * 2) * g] += 128;
-
-			if (numBoards > 1) {
-				memcpy(&messages[package_index + (256 * 2) * (numGeometriesPerPackage + g)], &phases_disc[256], 256 * sizeof(unsigned char)); //Top phase
-				memcpy(&messages[package_index + (256 * 2) * (numGeometriesPerPackage + g) + 256], &amplitudes_disc[256], 256 * sizeof(unsigned char));//Top amplitude
-
-				messages[package_index + (256 * 2) * (numGeometriesPerPackage + g)] += 128;
+			for (int b = 0; b < numBoards; b++) {
+				int offset = package_index + (256 * 2) * (numGeometriesPerPackage * b + g);
+				memcpy(&messages[offset], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+				memcpy(&messages[offset + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+				messages[offset] += 128;
 			}
 
-
-			if (p == 0 && g == 0) { // Added by Ryuji
-				memcpy(&initMessage[0], &phases_disc[0], (256 * sizeof(unsigned char))); //Bottom phase 
-				memcpy(&initMessage[256], &amplitudes_disc[0], (256 * sizeof(unsigned char))); //Bottom amplitude 
-				initMessage[0] += 128;
-				if (numBoards > 1) {
-					memcpy(&initMessage[2*256 ], &phases_disc[256], (256 * sizeof(unsigned char))); //Bottom phase 
-					memcpy(&initMessage[3 * 256], &amplitudes_disc[256], (256 * sizeof(unsigned char))); //Bottom amplitude 
-					initMessage[256 * numBoards] += 128;
+			if (p == 0 && g == 0) {
+				for (int b = 0; b < numBoards; b++) {
+					memcpy(&initMessage[512 * b], &phases_disc[256 * b], 256 * sizeof(unsigned char));
+					memcpy(&initMessage[512 * b + 256], &amplitudes_disc[256 * b], 256 * sizeof(unsigned char));
+					initMessage[512 * b] += 128;
 				}
-				
-				
 			}
 			geometry++;
 		}
